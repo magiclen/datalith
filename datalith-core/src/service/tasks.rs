@@ -30,6 +30,8 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 // A task which is still running at this many starts in a row is failed instead of being run again.
 const MAX_CRASH_RECOVERIES: i64 = 3;
+const MAX_OUTCOME_ATTEMPTS: u32 = 6;
+const OUTCOME_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(super) struct PendingDirectory {
     pub path:  PathBuf,
@@ -684,12 +686,22 @@ impl DatalithService {
 
     pub(super) async fn recover_tasks(&self) -> Result<(), ServiceError> {
         let rows = sqlx::query(
-            "SELECT metadata, crash_count FROM tasks WHERE status IN ('running','cancelling')",
+            "SELECT id, metadata, crash_count FROM tasks WHERE status IN ('running','cancelling')",
         )
         .fetch_all(&self.0.datalith.0.db)
         .await?;
         for row in rows {
-            let mut task: Task = serde_json::from_str(row.try_get("metadata")?)?;
+            let metadata = row.try_get("metadata")?;
+            let mut task: Task = match serde_json::from_str(metadata) {
+                Ok(task) => task,
+                Err(error) => {
+                    let mut tx = self.0.datalith.0.db.begin_with("BEGIN IMMEDIATE").await?;
+                    Self::fail_unreadable_task_tx(&mut tx, row.try_get("id")?, metadata, &error)
+                        .await?;
+                    tx.commit().await?;
+                    continue;
+                },
+            };
             let mut crash_count: i64 = row.try_get("crash_count")?;
             if task.status == TaskStatus::Cancelling {
                 task.status = TaskStatus::Cancelled;
@@ -735,13 +747,50 @@ impl DatalithService {
                 continue;
             };
             if entry.file_type().await?.is_dir() {
-                if self.get_task(id).await?.is_none() {
-                    fs::remove_dir_all(entry.path()).await?;
-                } else {
-                    self.clean_task_files(id, true).await?;
+                match self.get_task(id).await {
+                    Ok(None) => {
+                        if let Err(error) = fs::remove_dir_all(entry.path()).await {
+                            tracing::warn!(%id, %error, "cannot remove a task directory");
+                        }
+                    },
+                    Ok(Some(_)) => self.clean_task_files(id, true).await?,
+                    // Keep the files of an unreadable task until its record expires.
+                    Err(ServiceError::Json(_)) => (),
+                    Err(error) => return Err(error),
                 }
             }
         }
+        Ok(())
+    }
+
+    // Fail a saved task that this version cannot read, so that it cannot block the queue or the startup.
+    async fn fail_unreadable_task_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        id: Uuid,
+        metadata: &str,
+        error: &serde_json::Error,
+    ) -> Result<(), ServiceError> {
+        tracing::error!(%id, %error, "cannot read a saved task");
+        let now = Utc::now();
+        let metadata = match serde_json::from_str::<Task>(metadata) {
+            Ok(mut task) => {
+                task.status = TaskStatus::Failed;
+                task.stage = status_name(task.status).into();
+                task.updated_at = now;
+                task.error = Some(TaskError {
+                    code:    "unreadable_task".into(),
+                    message: "This version of the service cannot read the saved task.".into(),
+                });
+                serde_json::to_string(&task)?
+            },
+            Err(_) => metadata.into(),
+        };
+        sqlx::query("UPDATE tasks SET status='failed', updated_at=?, metadata=? WHERE id=?")
+            .bind(now.timestamp_millis())
+            .bind(metadata)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
         Ok(())
     }
 
@@ -755,20 +804,31 @@ impl DatalithService {
         if self.0.shutdown.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let mut tx = self.0.datalith.0.db.begin_with("BEGIN IMMEDIATE").await?;
-        let row = sqlx::query(
-            "SELECT metadata,work FROM tasks WHERE status='queued' AND (? IS NULL OR id=?) ORDER \
-             BY created_at,id LIMIT 1",
-        )
-        .bind(only)
-        .bind(only)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
+        let (mut tx, mut task, mut work) = loop {
+            let mut tx = self.0.datalith.0.db.begin_with("BEGIN IMMEDIATE").await?;
+            let row = sqlx::query(
+                "SELECT id,metadata,work FROM tasks WHERE status='queued' AND (? IS NULL OR id=?) \
+                 ORDER BY created_at,id LIMIT 1",
+            )
+            .bind(only)
+            .bind(only)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let metadata = row.try_get("metadata")?;
+            let task = serde_json::from_str::<Task>(metadata);
+            let work = serde_json::from_str::<Work>(row.try_get("work")?);
+            match task.and_then(|task| Ok((task, work?))) {
+                Ok((task, work)) => break (tx, task, work),
+                Err(error) => {
+                    Self::fail_unreadable_task_tx(&mut tx, row.try_get("id")?, metadata, &error)
+                        .await?;
+                    tx.commit().await?;
+                },
+            }
         };
-        let mut task: Task = serde_json::from_str(row.try_get("metadata")?)?;
-        let mut work: Work = serde_json::from_str(row.try_get("work")?)?;
         // Freeze legacy recipes before the first attempt with this service version.
         match &mut work {
             Work::Upload {
@@ -876,16 +936,38 @@ impl DatalithService {
                 ..
             } => self.import_archive(id, cancel.clone()).await,
         };
-        let outcome = if self.0.shutdown.load(Ordering::Acquire)
+        let interrupted = self.0.shutdown.load(Ordering::Acquire)
             && result.is_err()
-            && !cancel.load(Ordering::Acquire)
+            && !cancel.load(Ordering::Acquire);
+        // A full disk can also stop the database from saving the outcome, so free the space of the partial output first.
+        if result.is_err()
+            && let Err(error) = self.clean_task_files(id, true).await
         {
-            self.requeue_interrupted(id).await
-        } else {
-            self.finish_task(id, result).await
-        };
-        if let Err(error) = outcome {
+            tracing::warn!(task_id=%id, %error, "task staging cleanup failed");
+        }
+        let mut attempts = 1;
+        loop {
+            let outcome = if interrupted {
+                self.requeue_interrupted(id).await
+            } else {
+                self.finish_task(id, &result).await
+            };
+            let Err(error) = outcome else {
+                break;
+            };
             tracing::error!(task_id=%id, %error, "cannot record task outcome");
+            let stopping = self.0.stopping.notified();
+            tokio::pin!(stopping);
+            stopping.as_mut().enable();
+            if !matches!(error, ServiceError::Database(_))
+                || attempts >= MAX_OUTCOME_ATTEMPTS
+                || self.0.shutdown.load(Ordering::Acquire)
+            {
+                break;
+            }
+            attempts += 1;
+            // A shutdown ends the waiting and allows one last attempt.
+            tokio::select! { _ = stopping => (), _ = tokio::time::sleep(OUTCOME_RETRY_INTERVAL) => () }
         }
         if let Err(error) = self.clean_task_files(id, false).await {
             tracing::warn!(task_id=%id, %error, "task staging cleanup failed");
@@ -975,7 +1057,7 @@ impl DatalithService {
     async fn finish_task(
         &self,
         id: Uuid,
-        result: Result<serde_json::Value, ServiceError>,
+        result: &Result<serde_json::Value, ServiceError>,
     ) -> Result<(), ServiceError> {
         let _mutation = self.0.mutations.lock().await;
         let mut task = self.get_task(id).await?.ok_or(ServiceError::NotFound)?;
@@ -990,7 +1072,7 @@ impl DatalithService {
                     self.save_task(&mut task).await?;
                 } else {
                     let mut tx = self.0.datalith.0.db.begin_with("BEGIN IMMEDIATE").await?;
-                    Self::complete_task_tx(&mut tx, id, &result).await?;
+                    Self::complete_task_tx(&mut tx, id, result).await?;
                     tx.commit().await?;
                 }
             },
@@ -1002,6 +1084,9 @@ impl DatalithService {
                 } else {
                     TaskStatus::Failed
                 };
+                if task.status == TaskStatus::Failed && error.code() == "internal_error" {
+                    tracing::error!(%id, %error, "task failed");
+                }
                 task.stage = status_name(task.status).into();
                 task.error = Some(TaskError {
                     code:    error.code().into(),
@@ -1074,7 +1159,8 @@ impl DatalithService {
             match fs::remove_dir_all(self.work_directory(id)).await {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
+                // The next startup removes the directories of missing tasks.
+                Err(error) => tracing::warn!(%id, %error, "cannot remove a task directory"),
             }
         }
         Ok(())

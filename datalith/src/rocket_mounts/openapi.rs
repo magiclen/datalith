@@ -297,7 +297,7 @@ impl Modify for Documentation {
                     ("415", "The media or processing feature is not supported."),
                     ("422", "Invalid request parameters."),
                     ("500", "The service could not complete the request."),
-                    ("503", "Writes are paused; retry later."),
+                    ("503", "An export pauses writes, or the service is stopping; retry later."),
                 ] {
                     operation.responses.responses.entry(status.into()).or_insert_with(|| {
                         ResponseBuilder::new()

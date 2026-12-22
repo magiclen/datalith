@@ -16,8 +16,8 @@ pub enum ServiceError {
     /// The request conflicts with the current state.
     #[error("{0}")]
     Conflict(String),
-    /// Content writes are paused while an export runs.
-    #[error("content writes are paused for an export")]
+    /// The service cannot accept the operation now, because an export pauses content writes or the service is stopping.
+    #[error("the service cannot accept this operation now; try again later")]
     Busy,
     /// The task was cancelled.
     #[error("task cancelled")]

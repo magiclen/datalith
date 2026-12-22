@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, ErrorKind, Read},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -39,7 +39,22 @@ fn read_xml(reader: impl Read) -> Result<Option<Vec<u8>>, ServiceError> {
 fn read_svg(reader: impl Read) -> Result<(Option<Vec<u8>>, bool), ServiceError> {
     let mut reader = BufReader::new(reader);
     let compressed = reader.fill_buf()?.starts_with(&[0x1F, 0x8B]);
-    let data = if compressed { read_xml(GzDecoder::new(reader))? } else { read_xml(reader)? };
+    let data = if compressed {
+        read_xml(GzDecoder::new(reader)).map_err(|error| match error {
+            // These kinds mean damaged data, not a failure to read the file.
+            ServiceError::Io(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                ServiceError::Invalid(format!("Cannot decompress the SVG: {error}"))
+            },
+            error => error,
+        })?
+    } else {
+        read_xml(reader)?
+    };
     Ok((data, compressed))
 }
 

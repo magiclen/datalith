@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS media (
     metadata TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS media_created_at ON media(created_at, id);
-CREATE INDEX IF NOT EXISTS media_expiry ON media(expires_at);
+-- Expiry checks use this index, and counting the available media only reads this index.
+CREATE INDEX IF NOT EXISTS media_available ON media(expires_at, consumed_at);
 CREATE INDEX IF NOT EXISTS media_consumed ON media(consumed_at) WHERE consumed_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS media_files (
     media_id BLOB NOT NULL REFERENCES media(id) ON DELETE CASCADE,

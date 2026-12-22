@@ -333,6 +333,49 @@ async fn repeated_crashes_fail_a_task_until_it_is_retried() {
 }
 
 #[tokio::test]
+async fn unreadable_tasks_fail_without_blocking_the_queue() {
+    let directory = TempDir::new().unwrap();
+    Datalith::new(directory.path()).await.unwrap().close().await;
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new().filename(directory.path().join(PATH_DB_FILE)),
+    )
+    .await
+    .unwrap();
+    let unknown = store_pending_task(directory.path(), &pool, TaskStatus::Queued, "unknown").await;
+    let damaged = store_pending_task(directory.path(), &pool, TaskStatus::Running, "damaged").await;
+    let queued = store_pending_task(directory.path(), &pool, TaskStatus::Queued, "queued").await;
+    sqlx::query("UPDATE tasks SET work='{\"Unknown\":{}}', created_at=0 WHERE id=?")
+        .bind(unknown)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET metadata='{' WHERE id=?")
+        .bind(damaged)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let service = DatalithService::new(
+        Datalith::new(directory.path()).await.unwrap(),
+        ServiceConfig::default(),
+    )
+    .await
+    .unwrap();
+    wait_task(&service, queued).await;
+    let task = service.get_task(unknown).await.unwrap().unwrap();
+    assert_eq!(TaskStatus::Failed, task.status);
+    assert_eq!("unreadable_task", task.error.unwrap().code);
+    let status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id=?")
+        .bind(damaged)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!("failed", status);
+    pool.close().await;
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_service_without_workers_runs_only_the_requested_task() {
     let directory = TempDir::new().unwrap();
     let service = DatalithService::new_without_workers(

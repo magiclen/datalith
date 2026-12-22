@@ -30,6 +30,8 @@ pub const PATH_FILE_DIRECTORY: &str = "datalith.files";
 
 const DATABASE_VERSION: u32 = 2;
 const MAX_DATABASE_CONNECTIONS: u32 = 4;
+// One transaction for each batch avoids a disk sync for every removed file.
+pub(crate) const STORAGE_FILE_BATCH_SIZE: usize = 200;
 
 #[derive(Debug)]
 pub(crate) struct DatalithInner {
@@ -265,6 +267,14 @@ impl Datalith {
                 .execute(pool)
                 .await?;
         }
+        // Version 2 stores created before this index was added do not have it yet either.
+        // It also covers the older `media_expiry` index.
+        sqlx::raw_sql(
+            "CREATE INDEX IF NOT EXISTS media_available ON media(expires_at, consumed_at);
+             DROP INDEX IF EXISTS media_expiry;",
+        )
+        .execute(pool)
+        .await?;
         let created: String =
             sqlx::query_scalar("SELECT value FROM sys_db_information WHERE key='create_time'")
                 .fetch_one(pool)
@@ -324,9 +334,9 @@ impl Datalith {
 
 impl Datalith {
     /// Clear untracked files in the file system.
-    pub(crate) async fn clear_untracked_files(&self) -> Result<usize, DatalithReadError> {
+    pub(crate) async fn clear_untracked_files(&self) -> Result<(), DatalithReadError> {
         let file_directory = self.get_file_directory().await?;
-        // Load every storage ID in use with one query; only the other entries need the careful checks below, which run again before removing anything.
+        // Load every storage ID in use with one query; only the other files need the careful checks, which run again before removing anything.
         let used_storage_ids: HashSet<Uuid> = sqlx::query_scalar(
             "SELECT COALESCE(b.storage_id, f.id) FROM files f LEFT JOIN blob_files b ON b.file_id \
              = f.id",
@@ -335,121 +345,100 @@ impl Datalith {
         .await?
         .into_iter()
         .collect();
-        let mut directory = fs::read_dir(file_directory).await?;
-        let mut counter = 0;
-        while let Some(entry) = directory.next_entry().await? {
-            let path = entry.path();
-            let file_type = entry.file_type().await?;
-            if file_type.is_dir() {
-                allow_not_found_error(fs::remove_dir_all(path).await)?;
-                counter += 1;
-                continue;
-            }
-            let id = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| u128::from_str_radix(name, 16).ok())
-                .map(Uuid::from_u128);
-            if let Some(id) = id {
-                if used_storage_ids.contains(&id) {
-                    continue;
-                }
-                let _guard = DeleteGuard::new(self.clone(), id).await;
-                let aliases: Vec<Uuid> =
-                    sqlx::query_scalar("SELECT file_id FROM blob_files WHERE storage_id = ?")
-                        .bind(id)
-                        .fetch_all(&self.0.db)
-                        .await?;
-                {
-                    let lifecycle = self.0._file_lifecycle.lock().unwrap();
-                    if lifecycle.opening.contains_key(&id)
-                        || aliases.iter().any(|id| lifecycle.opening.contains_key(id))
-                    {
-                        continue;
-                    }
-                }
-                let tracked = sqlx::query(
-                    "SELECT 1 FROM files LEFT JOIN blob_files ON files.id = blob_files.file_id
-                     WHERE files.id = ? AND (blob_files.storage_id IS NULL OR \
-                     blob_files.storage_id = files.id)
-                     UNION ALL SELECT 1 FROM files JOIN blob_files ON files.id = \
-                     blob_files.file_id WHERE storage_id = ? LIMIT 1",
-                )
-                .bind(id)
-                .bind(id)
-                .fetch_optional(&self.0.db)
-                .await?
-                .is_some();
-                if tracked {
-                    continue;
-                }
-                allow_not_found_error(fs::remove_file(path).await)?;
-            } else {
-                allow_not_found_error(fs::remove_file(path).await)?;
-            }
-            counter += 1;
-        }
-        let untracked: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT file_id FROM blob_files WHERE NOT EXISTS (SELECT 1 FROM files WHERE id = \
+        // Mappings can also outlive their files.
+        let mut unused_storage_ids: HashSet<Uuid> = sqlx::query_scalar(
+            "SELECT storage_id FROM blob_files WHERE NOT EXISTS (SELECT 1 FROM files WHERE id = \
              file_id)",
         )
         .fetch_all(&self.0.db)
-        .await?;
-        for id in untracked {
-            let _guard = DeleteGuard::new(self.clone(), id).await;
-            if self.0._file_lifecycle.lock().unwrap().opening.contains_key(&id) {
+        .await?
+        .into_iter()
+        .collect();
+        let mut directory = fs::read_dir(file_directory).await?;
+        while let Some(entry) = directory.next_entry().await? {
+            let path = entry.path();
+            let removed = if entry.file_type().await?.is_dir() {
+                fs::remove_dir_all(&path).await
+            } else {
+                let id = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| u128::from_str_radix(name, 16).ok())
+                    .map(Uuid::from_u128);
+                match id {
+                    Some(id) if used_storage_ids.contains(&id) => continue,
+                    // Other spellings of an ID are not names of stored files.
+                    Some(id) if self.storage_path(id).file_name() == path.file_name() => {
+                        unused_storage_ids.insert(id);
+                        continue;
+                    },
+                    _ => fs::remove_file(&path).await,
+                }
+            };
+            if let Err(error) = allow_not_found_error(removed) {
+                tracing::warn!(path = %path.display(), %error, "cannot remove an untracked file");
+            }
+        }
+        let unused_storage_ids: Vec<Uuid> = unused_storage_ids.into_iter().collect();
+        for ids in unused_storage_ids.chunks(STORAGE_FILE_BATCH_SIZE) {
+            self.clear_untracked_storage_files(ids).await?;
+        }
+        Ok(())
+    }
+
+    /// Remove the given storage files that nothing uses, in one transaction.
+    /// Return the finished IDs; files that are still being read are left out.
+    /// A file that cannot be removed is also finished, and the next full scan tries it again.
+    pub(crate) async fn clear_untracked_storage_files(
+        &self,
+        storage_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DatalithReadError> {
+        let mut finished = Vec::with_capacity(storage_ids.len());
+        // Keep every guard until the commit, so nothing opens these files before that.
+        let mut guards = Vec::new();
+        let mut tx = self.0.db.begin_with("BEGIN IMMEDIATE").await?;
+        for storage_id in storage_ids.iter().copied() {
+            let mut ids: HashSet<Uuid> =
+                sqlx::query_scalar("SELECT file_id FROM blob_files WHERE storage_id = ?")
+                    .bind(storage_id)
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .into_iter()
+                    .collect();
+            ids.insert(storage_id);
+            let Some(acquired) = DeleteGuard::try_acquire_multiple(self.clone(), &ids) else {
+                continue;
+            };
+            guards.extend(acquired);
+            let tracked = sqlx::query(
+                "SELECT 1 FROM files f LEFT JOIN blob_files b ON b.file_id = f.id WHERE f.id = ? \
+                 AND (b.storage_id IS NULL OR b.storage_id = f.id) UNION ALL SELECT 1 FROM \
+                 blob_files b JOIN files f ON f.id = b.file_id WHERE b.storage_id = ? LIMIT 1",
+            )
+            .bind(storage_id)
+            .bind(storage_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+            finished.push(storage_id);
+            if !tracked
+                && let Err(error) =
+                    allow_not_found_error(fs::remove_file(self.storage_path(storage_id)).await)
+            {
+                // Keep the mappings while the file still exists.
+                tracing::warn!(%storage_id, %error, "cannot remove a stored file");
                 continue;
             }
             sqlx::query(
-                "DELETE FROM blob_files WHERE file_id = ? AND NOT EXISTS (SELECT 1 FROM files \
-                 WHERE id = ?)",
+                "DELETE FROM blob_files WHERE storage_id = ? AND NOT EXISTS (SELECT 1 FROM files \
+                 WHERE id = file_id)",
             )
-            .bind(id)
-            .bind(id)
-            .execute(&self.0.db)
+            .bind(storage_id)
+            .execute(&mut *tx)
             .await?;
         }
-        Ok(counter)
-    }
-
-    pub(crate) async fn clear_untracked_storage_file(
-        &self,
-        storage_id: Uuid,
-    ) -> Result<bool, DatalithReadError> {
-        let mut ids: HashSet<Uuid> =
-            sqlx::query_scalar("SELECT file_id FROM blob_files WHERE storage_id = ?")
-                .bind(storage_id)
-                .fetch_all(&self.0.db)
-                .await?
-                .into_iter()
-                .collect();
-        ids.insert(storage_id);
-        let Some(_guards) = DeleteGuard::try_acquire_multiple(self.clone(), &ids) else {
-            return Ok(false);
-        };
-        let mut tx = self.0.db.begin_with("BEGIN IMMEDIATE").await?;
-        let tracked = sqlx::query(
-            "SELECT 1 FROM files f LEFT JOIN blob_files b ON b.file_id = f.id WHERE f.id = ? AND \
-             (b.storage_id IS NULL OR b.storage_id = f.id) UNION ALL SELECT 1 FROM blob_files b \
-             JOIN files f ON f.id = b.file_id WHERE b.storage_id = ? LIMIT 1",
-        )
-        .bind(storage_id)
-        .bind(storage_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_some();
-        if !tracked {
-            allow_not_found_error(fs::remove_file(self.storage_path(storage_id)).await)?;
-        }
-        sqlx::query(
-            "DELETE FROM blob_files WHERE storage_id = ? AND NOT EXISTS (SELECT 1 FROM files \
-             WHERE id = file_id)",
-        )
-        .bind(storage_id)
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(finished)
     }
 }
 

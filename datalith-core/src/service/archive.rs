@@ -51,6 +51,13 @@ struct ArchiveSnapshot {
     guards:   Vec<OpenGuard>,
 }
 
+// The part of a saved import result that a repeated import needs.
+#[derive(Default, Deserialize)]
+struct ImportedIds {
+    id_map:      BTreeMap<Uuid, Uuid>,
+    file_id_map: BTreeMap<Uuid, Uuid>,
+}
+
 struct ValidatedArchive {
     manifest:  Manifest,
     digest:    String,
@@ -254,16 +261,38 @@ impl DatalithService {
                 .bind(archive.manifest.archive_id)
                 .fetch_optional(&mut *tx)
                 .await?;
+        let now = Utc::now();
+        let mut imported_ids = ImportedIds::default();
+        // Media which an earlier import added or matched but which was deleted afterwards.
+        let mut deleted = HashSet::new();
         if let Some((digest, result)) = previous {
             if digest != archive.digest {
                 return Err(ServiceError::Conflict(
                     "archive ID was already used by different content".into(),
                 ));
             }
-            let result = serde_json::from_str(&result)?;
-            Self::complete_task_tx(&mut tx, task_id, &result).await?;
-            tx.commit().await?;
-            return Ok(result);
+            imported_ids = serde_json::from_str(&result)?;
+            for media in &archive.manifest.media {
+                // Deleted single-use media may have been used already, so it must not come back.
+                if media.single_use || !available(media, now) {
+                    continue;
+                }
+                if let Some(id) = imported_ids.id_map.get(&media.id)
+                    && sqlx::query("SELECT 1 FROM media WHERE id = ?")
+                        .bind(id)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .is_none()
+                {
+                    deleted.insert(media.id);
+                }
+            }
+            if deleted.is_empty() {
+                let result = serde_json::from_str(&result)?;
+                Self::complete_task_tx(&mut tx, task_id, &result).await?;
+                tx.commit().await?;
+                return Ok(result);
+            }
         }
         let mut prepared = HashMap::new();
         for media in &archive.manifest.media {
@@ -274,21 +303,33 @@ impl DatalithService {
                 });
             }
         }
-        let mut id_map = BTreeMap::<String, String>::new();
-        let mut file_id_map = BTreeMap::<String, String>::new();
-        let mut resolved_files = HashMap::new();
+        let ImportedIds {
+            mut id_map,
+            mut file_id_map,
+        } = imported_ids;
+        let mut resolved_files = file_id_map
+            .iter()
+            .map(|(source, target)| (*source, *target))
+            .collect::<HashMap<_, _>>();
         let mut imported = 0u64;
         let mut skipped = 0u64;
         let mut guards = Vec::new();
         let mut linked = false;
-        let now = Utc::now();
         for mut media in archive.manifest.media {
             check_cancelled(&cancel)?;
             let old_id = media.id;
             let mut inventory = archive.manifest.hls.remove(&old_id);
-            if media.consumed_at.is_some() || media.expires_at.is_some_and(|expiry| expiry <= now) {
+            if !available(&media, now) {
                 skipped += 1;
                 continue;
+            }
+            if let Some(id) = id_map.get(&old_id) {
+                if !deleted.contains(&old_id) {
+                    skipped += 1;
+                    continue;
+                }
+                // Restore it under the ID that the earlier import gave it.
+                media.id = *id;
             }
             let existing: Option<String> =
                 sqlx::query_scalar("SELECT metadata FROM media WHERE id = ?")
@@ -311,7 +352,7 @@ impl DatalithService {
                     existing_inventory.as_ref(),
                     inventory.as_ref(),
                 )? {
-                    id_map.insert(old_id.to_string(), existing.id.to_string());
+                    id_map.insert(old_id, existing.id);
                     let targets: HashMap<_, _> =
                         super::file_references(&existing, existing_inventory.as_ref())
                             .into_iter()
@@ -321,7 +362,7 @@ impl DatalithService {
                             .get(&role)
                             .ok_or_else(|| archive_error("equivalent media has different roles"))?;
                         let mapped = *resolved_files.entry(source.id).or_insert(target.id);
-                        file_id_map.insert(source.id.to_string(), mapped.to_string());
+                        file_id_map.insert(source.id, mapped);
                     }
                     skipped += 1;
                     continue;
@@ -345,9 +386,9 @@ impl DatalithService {
                 .into_iter()
                 .zip(media_files(&media, inventory.as_ref()).map(|file| file.id))
             {
-                file_id_map.insert(old.to_string(), new.to_string());
+                file_id_map.insert(old, new);
             }
-            id_map.insert(old_id.to_string(), media.id.to_string());
+            id_map.insert(old_id, media.id);
             imported += 1;
         }
         check_cancelled(&cancel)?;
@@ -355,12 +396,15 @@ impl DatalithService {
             self.sync_file_directory().await?;
         }
         let result = json!({"archive_id": archive.manifest.archive_id, "imported": imported, "skipped": skipped, "id_map": id_map, "file_id_map": file_id_map});
-        sqlx::query("INSERT INTO archive_imports(archive_id, digest, result) VALUES(?,?,?)")
-            .bind(archive.manifest.archive_id)
-            .bind(&archive.digest)
-            .bind(serde_json::to_string(&result)?)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO archive_imports(archive_id, digest, result) VALUES(?,?,?) ON \
+             CONFLICT(archive_id) DO UPDATE SET result = excluded.result",
+        )
+        .bind(archive.manifest.archive_id)
+        .bind(&archive.digest)
+        .bind(serde_json::to_string(&result)?)
+        .execute(&mut *tx)
+        .await?;
         Self::complete_task_tx(&mut tx, task_id, &result).await?;
         tx.commit().await?;
         drop(guards);
@@ -373,6 +417,10 @@ fn media_files<'a>(
     inventory: Option<&'a HlsInventory>,
 ) -> impl Iterator<Item = &'a MediaFile> {
     super::file_references(media, inventory).into_iter().map(|(_, file)| file)
+}
+
+fn available(media: &Media, now: DateTime<Utc>) -> bool {
+    media.consumed_at.is_none() && media.expires_at.is_none_or(|expiry| expiry > now)
 }
 
 fn check_cancelled(cancel: &AtomicBool) -> Result<(), ServiceError> {

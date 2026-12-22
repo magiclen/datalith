@@ -53,6 +53,7 @@ The input can be any `AsyncRead + Unpin`, including a Tokio file.
 An optional idempotency key avoids duplicate tasks when the same request is sent again.
 Tasks recover after restart, and failed or cancelled tasks can be retried while their input is kept.
 A task still running after three unexpected stops in a row fails with error code `repeated_interruption`.
+An unfinished task that this version cannot read fails with error code `unreadable_task`.
 
 ## Enable automatic conversion
 

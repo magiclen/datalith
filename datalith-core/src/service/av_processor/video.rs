@@ -314,6 +314,11 @@ pub(super) fn filters(stream: &Stream, rendition: &Rendition, origin: f64) -> St
     if matches!(stream.text("field_order"), "tt" | "bb" | "tb" | "bt") {
         filters.push("bwdif=mode=send_frame:deint=all".into());
     }
+    // Drop extra frames first, so the slow filters below do not process them.
+    filters.push(format!(
+        "fps={}/{}:start_time=0:eof_action=pass",
+        rendition.rate.numerator, rendition.rate.denominator
+    ));
     if stream.hdr() {
         filters.push(
             "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:\
@@ -323,8 +328,8 @@ pub(super) fn filters(stream: &Stream, rendition: &Rendition, origin: f64) -> St
     }
     filters.push(format!(
         "scale={width}:{height}:flags=lanczos,setsar=1,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black,\
-         format=yuv420p,fps={}/{}:start_time=0:eof_action=pass",
-        rendition.width, rendition.height, rendition.rate.numerator, rendition.rate.denominator
+         format=yuv420p",
+        rendition.width, rendition.height
     ));
     filters.join(",")
 }

@@ -97,21 +97,4 @@ impl DeleteGuard {
         }
         Some(guards)
     }
-
-    pub async fn new(datalith: Datalith, id: impl Into<Uuid>) -> Self {
-        let id = id.into();
-        loop {
-            let changed = datalith.0._file_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if datalith.0._file_lifecycle.lock().unwrap().deleting.insert(id) {
-                break;
-            }
-            changed.await;
-        }
-        Self {
-            _datalith: datalith,
-            id,
-        }
-    }
 }

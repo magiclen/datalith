@@ -4,8 +4,8 @@ use std::{
 };
 
 use datalith_core::{
-    ContentRequest, Datalith, DatalithService, ExportOptions, Media, ServiceConfig, Task,
-    TaskStatus, UploadOptions, Uuid,
+    ContentRequest, Datalith, DatalithService, ExportOptions, Media, Retention, ServiceConfig,
+    Task, TaskStatus, UploadOptions, Uuid,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -142,7 +142,8 @@ async fn archive_roundtrip_merges_content_and_remaps_conflicting_media() {
         .unwrap();
     source_media["file_name"] = Value::String("renamed.txt".into());
     changed[0].1 = serde_json::to_vec(&manifest).unwrap();
-    let merged = imported(&target, &pack(changed)).await;
+    let changed = pack(changed);
+    let merged = imported(&target, &changed).await;
     assert_eq!(1, merged["imported"]);
     assert_eq!(1, merged["skipped"]);
     let remapped: Uuid = merged["id_map"][first.id.to_string()].as_str().unwrap().parse().unwrap();
@@ -156,6 +157,11 @@ async fn archive_roundtrip_merges_content_and_remaps_conflicting_media() {
             .unwrap()
             .count()
     );
+    assert!(target.delete_media(remapped).await.unwrap());
+    let restored = imported(&target, &changed).await;
+    assert_eq!(1, restored["imported"]);
+    assert_eq!(merged["id_map"], restored["id_map"]);
+    assert_eq!("renamed.txt", target.get_media(remapped).await.unwrap().unwrap().file_name);
 
     let database = sqlx::SqlitePool::connect_with(
         sqlx::sqlite::SqliteConnectOptions::new()
@@ -195,6 +201,44 @@ async fn archive_roundtrip_merges_content_and_remaps_conflicting_media() {
     );
     restarted.close().await.unwrap();
     database.close().await;
+}
+
+#[tokio::test]
+async fn importing_again_restores_deleted_media_but_not_single_use_media() {
+    let (_source_directory, source) = service().await;
+    let (_target_directory, target) = service().await;
+    uploaded(&source, "kept.txt", b"kept content").await;
+    let deleted = uploaded(&source, "deleted.txt", b"deleted content").await;
+    let options = UploadOptions {
+        retention: Retention {
+            single_use: true,
+            ..Retention::default()
+        },
+        ..UploadOptions::default()
+    };
+    let task = source.submit_upload(&b"used content"[..], options, None).await.unwrap();
+    let task = completed(&source, task.id).await;
+    let used: Media = serde_json::from_value(task.result.unwrap()).unwrap();
+    let bytes = exported(&source).await;
+    assert_eq!(3, imported(&target, &bytes).await["imported"]);
+    for id in [deleted.id, used.id] {
+        assert!(target.delete_media(id).await.unwrap());
+    }
+
+    let result = imported(&target, &bytes).await;
+    assert_eq!(1, result["imported"]);
+    assert_eq!(2, result["skipped"]);
+    assert_eq!("2", target.list_media(1, 100).await.unwrap().total);
+    assert!(target.get_media(used.id).await.unwrap().is_none());
+    let mut content =
+        target.open_content(deleted.id, ContentRequest::default(), false).await.unwrap();
+    let mut actual = Vec::new();
+    content.file.read_to_end(&mut actual).await.unwrap();
+    assert_eq!(b"deleted content".as_slice(), actual);
+    drop(content);
+    assert_eq!(result, imported(&target, &bytes).await);
+    source.close().await.unwrap();
+    target.close().await.unwrap();
 }
 
 #[tokio::test]

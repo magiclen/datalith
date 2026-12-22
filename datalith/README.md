@@ -134,6 +134,8 @@ Automatic uploads have task kind `upload`; `result.kind` reports `resource`, `im
 You can request cancellation with `POST /tasks/TASK_ID/cancel` or retry failed and cancelled tasks with `POST /tasks/TASK_ID/retry`.
 If the service stops unexpectedly three times in a row while it runs a task, that task fails with error code `repeated_interruption` instead of running again; retry it after fixing the cause.
 A normal shutdown does not count, because it puts the interrupted task back into the queue.
+An unfinished task that the running version cannot read, for example after a downgrade, fails with error code `unreadable_task`.
+If the saved task record itself is damaged, reading that task returns `500` instead.
 
 An `Idempotency-Key` header lets a repeated request return the same task while its record is kept.
 Reusing a key with different content or settings returns a conflict.
@@ -244,6 +246,7 @@ Use `POST /exports` with `{}` to export all available media, or `{"ids":["MEDIA_
 After the task succeeds, download its artifact.
 Upload that TAR file to `POST /imports` using the multipart `file` field on another service.
 The import result reports any ID changes needed to avoid conflicts.
+Importing the same archive again adds nothing twice and restores items deleted since then, except single-use items.
 
 Archives contain media, saved originals, and generated outputs, including HLS segments, with one copy of each unique file.
 They do not transfer server settings, task history, playback sessions, or temporary MP4 exports.

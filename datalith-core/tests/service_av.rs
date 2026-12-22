@@ -756,6 +756,81 @@ async fn video_creates_only_hls_assets_and_collapses_effective_pairs() {
 }
 
 #[tokio::test]
+async fn hdr_video_becomes_sdr_at_a_lower_frame_rate() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source.mp4");
+    fixture(&source, &[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=256x144:rate=60:duration=2",
+        "-vf",
+        "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:\
+         colorspace=bt2020nc:range=tv",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+    ])
+    .await;
+    let service = service(&directory.path().join("store")).await;
+    let media = upload(&service, &source, UploadOptions {
+        kind: MediaKind::Video,
+        video: VideoOptions {
+            variants: vec![VideoVariantSpec {
+                resolution: 144, fps: 30
+            }],
+            ..VideoOptions::default()
+        },
+        ..UploadOptions::default()
+    })
+    .await;
+    let video = media.video.unwrap();
+    assert_eq!(1, video.variants.len());
+    assert_eq!((144, 30), (video.variants[0].resolution, video.variants[0].fps));
+
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(directory.path().join("store").join(datalith_core::PATH_DB_FILE)),
+    )
+    .await
+    .unwrap();
+    let inventory: String = sqlx::query_scalar("SELECT inventory FROM media_hls WHERE media_id=?")
+        .bind(media.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let inventory: serde_json::Value = serde_json::from_str(&inventory).unwrap();
+    let track = stored_track(&pool, &directory.path().join("store"), &inventory["tracks"][0]).await;
+    pool.close().await;
+    let output = directory.path().join("output.mp4");
+    fs::write(&output, track).await.unwrap();
+    let result = Command::new(ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-count_frames",
+            "-show_entries",
+            "stream=pix_fmt,color_space,color_transfer,color_primaries,nb_read_frames",
+            "-of",
+            "json",
+        ])
+        .arg(&output)
+        .output()
+        .await
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let stream = &result["streams"][0];
+    assert_eq!("yuv420p", stream["pix_fmt"]);
+    assert_eq!("bt709", stream["color_space"]);
+    assert_eq!("bt709", stream["color_transfer"]);
+    assert_eq!("bt709", stream["color_primaries"]);
+    assert_eq!("60", stream["nb_read_frames"]);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn video_trust_preserves_compliant_h264_and_mixed_rates_share_a_time_origin() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.mp4");

@@ -47,15 +47,17 @@ impl DatalithService {
                 .execute(&self.0.datalith.0.db)
                 .await?;
         }
+        // Reading invalid JSON is an error in SQLite, so skip the tasks whose saved data is damaged.
         let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM tasks WHERE status IN ('failed','cancelled') AND \
+            "SELECT id FROM tasks WHERE status IN ('failed','cancelled') AND CASE WHEN \
+             json_valid(metadata) AND json_valid(work) THEN \
              json_extract(metadata,'$.kind')='mp4_export' AND \
              ((json_extract(work,'$.Mp4Export.expires_at') IS NOT NULL AND \
              julianday(json_extract(work,'$.Mp4Export.expires_at'))<=julianday('now')) OR \
              (json_extract(work,'$.Mp4Export.session_hash') IS NOT NULL AND NOT EXISTS(SELECT 1 \
              FROM playback_sessions s JOIN media m ON m.id=s.media_id WHERE \
              s.token_hash=json_extract(tasks.work,'$.Mp4Export.session_hash') AND s.expires_at>? \
-             AND (m.expires_at IS NULL OR m.expires_at>?))))",
+             AND (m.expires_at IS NULL OR m.expires_at>?)))) ELSE 0 END",
         )
         .bind(now)
         .bind(now)

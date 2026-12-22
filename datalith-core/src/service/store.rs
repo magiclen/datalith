@@ -17,7 +17,7 @@ use super::{
     ServiceError,
     migration::{insert_media, timestamp},
 };
-use crate::{Datalith, PATH_FILE_DIRECTORY, guard::OpenGuard};
+use crate::{Datalith, PATH_FILE_DIRECTORY, datalith::STORAGE_FILE_BATCH_SIZE, guard::OpenGuard};
 
 impl DatalithService {
     pub(super) fn work_directory(&self, id: Uuid) -> PathBuf {
@@ -289,19 +289,21 @@ impl DatalithService {
 
     pub(super) async fn clear_released_files(&self) -> Result<(), ServiceError> {
         let ids: Vec<_> = self.0.released_files.lock().unwrap().iter().copied().collect();
-        for id in ids {
+        // Other requests can run between batches.
+        for ids in ids.chunks(STORAGE_FILE_BATCH_SIZE) {
             let Ok(_gate) = self.0.writes.try_read() else {
                 break;
             };
             let _mutation = self.0.mutations.lock().await;
-            if self
+            let finished = self
                 .0
                 .datalith
-                .clear_untracked_storage_file(id)
+                .clear_untracked_storage_files(ids)
                 .await
-                .map_err(|error| ServiceError::Internal(error.to_string()))?
-            {
-                self.0.released_files.lock().unwrap().remove(&id);
+                .map_err(|error| ServiceError::Internal(error.to_string()))?;
+            let mut released = self.0.released_files.lock().unwrap();
+            for id in finished {
+                released.remove(&id);
             }
         }
         Ok(())

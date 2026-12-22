@@ -140,7 +140,7 @@ pub(super) async fn upload(
     operation_id = "importMedia",
     summary = "Check and import a Datalith archive",
     tag = "Tasks",
-    description = "Import keeps IDs where possible and skips matching items. An ID used by different data is replaced with a new ID. The result includes the old-to-new ID maps. Importing the same archive again does not create duplicates. Version 2 archives include audio and HLS contents; version 1 archives remain supported.",
+    description = "Import keeps IDs where possible and skips matching items. An ID used by different data is replaced with a new ID. The result includes the old-to-new ID maps. Importing the same archive again does not create duplicates, and it restores media deleted since then, except single-use media. Version 2 archives include audio and HLS contents; version 1 archives remain supported.",
     request_body(content = super::openapi::ImportBody, content_type = "multipart/form-data"),
     params(
         ("Idempotency-Key" = Option<String>, Header, description = "An ASCII key stored with the task for seven days by default. The same key and input return the existing task. Different input with the same key returns 409.")
@@ -416,7 +416,7 @@ pub(super) fn docs(
     description = "Claim one fixed playback session and return its secret token. Read metadata before claiming because ordinary metadata reads and lists hide consumed media. The same idempotency key retries the original session. The token permits repeated content, original, HLS, and MP4 requests until fixed expiry, at most the media expiry. Deleting media invalidates it. Ordinary media do not require a session. The first reply and idempotent retries use the same millisecond-precision expiry.",
     params(
         ("id" = datalith_core::Uuid, Path),
-        ("Idempotency-Key" = Option<String>, Header, description = "An ASCII key stored with the task for seven days by default. The same key and input return the existing task. Different input with the same key returns 409.")
+        ("Idempotency-Key" = Option<String>, Header, description = "An ASCII key stored with the playback session. The same key and media ID return the existing session until it expires. Using the same key for different media returns 409.")
     ),
     responses(
         (status = 201, description = "The claimed playback session.", body = datalith_core::PlaybackSession, content_type = "application/json", headers(("Cache-Control" = String, description = "no-store for the secret session response.")))
